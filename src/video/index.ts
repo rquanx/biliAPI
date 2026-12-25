@@ -9,15 +9,17 @@ import { BaseRequest } from "../base/index.js";
 import Auth from "../base/Auth.js";
 import Downloader from "../utils/downloader.js";
 import { mergeMedia } from "../utils/ffmpeg.js";
-import { uuid } from "../utils/index.js";
+import { uuid, subtitleJsonToSrt } from "../utils/index.js";
 
 import type { GenerateNumberRange } from "../types/utils.js";
+import type { ReplyListV2Options, SubReplyListOptions } from "../types/reply.js";
 import type { VideoId } from "../types/index.js";
 import type {
   VideoDetailReturnType,
   PlayUrlReturnType,
   VideoQn,
   VideoCodec,
+  PlayerInfoReturnType,
 } from "../types/video.js";
 
 interface ProgressEvent {
@@ -75,6 +77,19 @@ export default class Video extends BaseRequest {
     return this.request.get(url, {
       params: params,
     });
+  }
+  /**
+   * 获取视频播放信息
+   */
+  async playerInfo(
+    params: VideoId & {
+      cid: number;
+    }
+  ): Promise<PlayerInfoReturnType> {
+    this.auth.authLogin();
+    const signParams = await this.WbiSign({ ...params, ...this.dm });
+    const url = `https://api.bilibili.com/x/player/wbi/v2`;
+    return this.request.get(`${url}?${signParams}`);
   }
   /**
    * 获取视频简介
@@ -265,11 +280,8 @@ export default class Video extends BaseRequest {
     [key: string]: any;
   }> {
     const url = `https://api.bilibili.com/x/web-interface/view`;
-    const data = {
-      aid: params.aid ?? this.aid,
-    };
     return this.request.get(url, {
-      params: data,
+      params: params,
     });
   }
   /**
@@ -286,9 +298,11 @@ export default class Video extends BaseRequest {
     high_quality?: 0 | 1;
   }): Promise<PlayUrlReturnType> {
     const url = `https://api.bilibili.com/x/player/wbi/playurl`;
+    const { aid, ...options } = params;
     const data = {
       fnver: 0,
-      ...params,
+      avid: aid,
+      ...options,
     };
     const signParams = await this.WbiSign(data);
     return this.request.get(`${url}?${signParams}`);
@@ -348,8 +362,9 @@ export default class Video extends BaseRequest {
     });
     const duration = detail.View?.duration;
     if (!duration) throw new Error("视频时长获取失败");
-
-    const totalSegment = Math.ceil(duration / 360);
+    const part = detail.View?.pages?.find((p) => p.cid === params.cid);
+    if (!part) throw new Error("未找到对应cid的视频分P");
+    const totalSegment = Math.ceil(part.duration / 360);
     const dmList: Buffer[] = [];
     // 从1开始
     for (let i = 0; i < totalSegment; i++) {
@@ -362,6 +377,77 @@ export default class Video extends BaseRequest {
     }
     // @ts-ignore
     return Buffer.concat(dmList);
+  }
+
+  /**
+   * 下载视频字幕，srt格式
+   * @param options
+   * @param options.aid 视频 aid, 与 bvid 二选一
+   * @param options.bvid 视频 bvid, 与 aid 二选一
+   * @param options.cid 视频 cid
+   * @param options.part 视频分 P，从0开始，如果传递 cid 则忽略
+   * @param options.subtitleId 字幕 id，优先使用
+   * @param options.lan 字幕语言，优先使用
+   * @param options.output 输出文件路径
+   * @param options.useV2 是否优先使用 subtitle_url_v2
+   */
+  async downloadSubtitle(
+    options: {
+      cid: number;
+      subtitleId?: number | string;
+      lan?: string;
+      output: string;
+      useV2?: boolean;
+    } & VideoId
+  ): Promise<string> {
+    this.auth.authLogin();
+    const detail = await this.playerInfo({
+      aid: options.aid,
+      bvid: options.bvid,
+      cid: options.cid,
+    });
+    // console.log(detail);
+    const subtitles = detail?.subtitle?.subtitles || [];
+    if (!subtitles.length) {
+      throw new Error("视频没有字幕");
+    }
+    let subtitle = subtitles.find((item) => {
+      if (options.subtitleId != null) {
+        return String(item.id || item.id_str) === String(options.subtitleId);
+      }
+      if (options.lan) {
+        return item.lan === options.lan || item.lan_doc === options.lan;
+      }
+      return false;
+    });
+    if (!subtitle && options.lan) {
+      subtitle = subtitles.find((item) => {
+        return (String(item.lan).includes(options.lan!) ||
+          String(item.lan_doc).includes(options.lan!));
+      });
+    }
+    if (!subtitle) {
+      subtitle = subtitles[0];
+    }
+    let url = options.useV2
+      ? subtitle.subtitle_url_v2 || subtitle.subtitle_url
+      : subtitle.subtitle_url || subtitle.subtitle_url_v2;
+    if (!url) {
+      throw new Error("字幕地址获取失败");
+    } else {
+      if (!url.startsWith("http")) {
+        url = `https:${url}`;
+      }
+    }
+    const res = await fetch(url, {
+      headers: {
+        Referer: "https://www.bilibili.com/",
+        cookie: this.auth.cookie,
+      },
+    });
+    const jsonData = (await res.json()) as any;
+    const srtData = subtitleJsonToSrt(jsonData);    fs.writeFileSync(options.output, srtData);
+    return options.output;
   }
 
   private authAid() {
@@ -514,10 +600,10 @@ export default class Video extends BaseRequest {
     const cachePath =
       options.disableVideo || options.disableAudio
         ? null
-        : options.cachePath ?? os.tmpdir();
+        : (options.cachePath ?? os.tmpdir());
 
     // let loadedSize = 0;
-    let audioDownloader: Downloader | null,
+    let audioDownloader: Downloader | null = null,
       videoDownloader: Downloader | null = null;
 
     if (!options.disableVideo) {
@@ -549,7 +635,7 @@ export default class Video extends BaseRequest {
             progress: {
               loaded: loaded,
               total: total,
-              progress: loaded / total,
+              progress: total ? loaded / total : 0,
             },
           };
           emitter.emit("progress", data);
@@ -600,12 +686,8 @@ export default class Video extends BaseRequest {
     }
 
     const clean = () => {
-      try {
-        fs.promises.unlink(videoDownloader.filePath);
-        fs.promises.unlink(audioDownloader.filePath);
-      } catch (error) {
-        console.warn(error);
-      }
+      videoDownloader?.cleanup().catch(console.warn);
+      audioDownloader?.cleanup().catch(console.warn);
     };
 
     emitter.on("download-completed", async files => {
@@ -646,11 +728,7 @@ export default class Video extends BaseRequest {
         if (!options.disableVideo) videoDownloader.start();
         if (!options.disableAudio) audioDownloader.start();
       },
-      cancel: () => {
-        if (!options.disableVideo) videoDownloader.cancel();
-        if (!options.disableAudio) audioDownloader.cancel();
-        clean();
-      },
+      cancel: clean,
       on(
         event: "progress" | "completed" | "error",
         callback: (res: any) => void
@@ -726,11 +804,7 @@ export default class Video extends BaseRequest {
     });
 
     const clean = () => {
-      try {
-        fs.promises.unlink(videoDownloader.filePath);
-      } catch (error) {
-        console.warn(error);
-      }
+      videoDownloader.cleanup().catch(console.warn);
     };
 
     emitter.on("error", () => {
@@ -746,10 +820,7 @@ export default class Video extends BaseRequest {
       start: () => {
         videoDownloader.start();
       },
-      cancel: () => {
-        videoDownloader.cancel();
-        clean();
-      },
+      cancel: clean,
       on(
         event: "progress" | "completed" | "error",
         callback: (res: any) => void
@@ -777,7 +848,7 @@ export default class Video extends BaseRequest {
       plat: 1,
       rpid: rpid,
     };
-    const _reply = new Reply(this.auth, false, this.aid);
+    const _reply = new Reply(this.auth, this.noAuthUseCookie, this.aid, 1);
 
     return {
       /**
@@ -786,6 +857,7 @@ export default class Video extends BaseRequest {
        */
       setOid: (oid: number) => {
         replyParams.oid = oid;
+        _reply.setOid(oid);
       },
       /**
        * 评论列表
@@ -802,6 +874,10 @@ export default class Video extends BaseRequest {
       }) => {
         return _reply.list({ ...replyParams, ...params });
       },
+      /** 新版一级评论列表 */
+      listV2: (params?: ReplyListV2Options) => _reply.listV2(params),
+      /** 楼中楼评论列表 */
+      subList: (params: SubReplyListOptions) => _reply.subList(params),
       /**
        * 评论个数
        */
@@ -822,6 +898,7 @@ export default class Video extends BaseRequest {
         message: string;
         at_name_to_mid?: string;
         pictures?: string;
+        gaia_source?: string;
       }) => {
         this.authAid();
         return _reply.add({ ...replyParams, ...params });

@@ -30,7 +30,7 @@ export class BaseRequest {
     this.auth = auth;
     this.dm = {
       dm_img_list: "[]",
-      dm_img_str: "",
+      dm_img_str: "V2ViR0wgMS",
       dm_cover_img_str: fakeDmCoverImgStr(
         "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0XX)), SwiftShader driver)Google Inc. (Google)"
       ),
@@ -41,7 +41,8 @@ export class BaseRequest {
       timeout: 100000,
       headers: {
         "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        Referer: "https://www.bilibili.com/",
       },
       ...axiosOptions,
     });
@@ -121,20 +122,17 @@ export class BaseRequest {
     return encWbi(params, this.wbiKeys.img_key, this.wbiKeys.sub_key);
   }
   /**
-   * 获取buvid3,buvid3
+   * 获取 buvid3、buvid（对应 buvid4）
    */
-  protected async getBuvid() {
+  protected async getBuvid(): Promise<{ buvid3: string; buvid: string }> {
     if (this.buvid?.buvid3) return this.buvid;
-    const res = await this.request.get(
+    const res: any = await this.request.get(
       "https://api.bilibili.com/x/frontend/finger/spi"
     );
     this.buvid = {
-      buvid3: res.data.b_3,
-      buvid: res.data.b_4,
+      buvid3: res.b_3,
+      buvid: res.b_4,
     };
-    return {
-      buvid3: res.data.b_3,
-      buvid: res.data.b_4,
-    };
+    return this.buvid;
   }
 }

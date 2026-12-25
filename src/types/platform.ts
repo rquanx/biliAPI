@@ -51,7 +51,7 @@ interface Watermark {
   id: number;
   mid: number;
   uname: string;
-  state: number;
+  state: 0 | 1;
   type: number;
   position: number;
   url: string;
@@ -70,7 +70,10 @@ interface Archive {
   tp_info: TPInfo;
   title: string;
   author: string;
+  /** 16:9 封面地址 */
   cover: string;
+  /** 4:3 封面（首页推荐流）地址，未设置时为空 */
+  cover43?: string;
   reject_reason: string;
   reject_reason_url: string;
   tag: string;
@@ -217,7 +220,7 @@ export interface getArchivesReturnType {
 }
 
 export type UploaderType = "web";
-export type SubmitType = "web" | "client" | "b-cut";
+export type SubmitType = "web" | "b-cut" | "webV3";
 
 export interface getSeasonListReturnType {
   play_type: 1 | number;

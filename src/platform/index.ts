@@ -138,17 +138,21 @@ export default class Platform extends BaseRequest {
         }
       }
     );
-    const queue = new PQueue({ concurrency: 1 });
+    // 禁用重试时请求可能立即失败，先注册好事件再启动队列。
+    const queue = new PQueue({ concurrency: 1, autoStart: false });
     const emitter = new EventEmitter();
 
     const uploadTasks: WebVideoUploader[] = [];
     for (let i = 0; i < mediaOptions.length; i++) {
       const uploader = new WebVideoUploader(mediaOptions[i], this.auth, {
-        retryDelay: retryOptions.delay,
-        retryTimes: retryOptions.times,
+        retryDelay: retryOptions.delay ?? 3000,
+        retryTimes: retryOptions.times ?? 3,
       });
       uploadTasks.push(uploader);
-      queue.add(() => uploader.upload());
+      // 只从任务 Promise 转发失败，避免与上传器和队列的 error 事件重复。
+      queue.add(() => uploader.upload()).catch(err => {
+        emitter.emit("error", err);
+      });
     }
 
     const totalSize = sum(
@@ -174,9 +178,6 @@ export default class Platform extends BaseRequest {
           totalSize: totalSize,
         });
       });
-      uploader.emitter.on("error", err => {
-        emitter.emit("error", err);
-      });
     });
 
     const videos: {
@@ -188,21 +189,17 @@ export default class Platform extends BaseRequest {
       videos.push(data);
     });
 
-    queue.on("error", err => {
-      emitter.emit("error", err);
-    });
-
     const pause = () => {
       queue.pause();
-      uploadTasks.map(uploader => uploader.queue && uploader.pause());
+      uploadTasks.forEach(uploader => uploader.pause());
     };
     const start = () => {
       queue.start();
-      uploadTasks.map(uploader => uploader.queue && uploader.start());
+      uploadTasks.forEach(uploader => uploader.start());
     };
     const cancel = () => {
       queue.clear();
-      uploadTasks.map(uploader => uploader.queue && uploader.cancel());
+      uploadTasks.forEach(uploader => uploader.cancel());
     };
 
     return {
@@ -215,7 +212,7 @@ export default class Platform extends BaseRequest {
     };
   }
   /**
-   * 投稿视频，推荐submit使用client参数
+   * 投稿视频，推荐submit使用web参数
    * on("completed", data => {})可以监听上传完成
    * @param filePaths 文件路径
    * @param options
@@ -230,7 +227,7 @@ export default class Platform extends BaseRequest {
       submit: SubmitType;
     } = {
       uploader: "web",
-      submit: "client",
+      submit: "webV3",
     },
     retryOptions: {
       times?: number;
@@ -247,9 +244,9 @@ export default class Platform extends BaseRequest {
     );
 
     const submitApiObj = {
-      client: this.addMediaClientApi.bind(this),
       web: this.addMediaWebApi.bind(this),
       "b-cut": this.addMediaBCutApi.bind(this),
+      webV3: this.addMediaWebApiV3.bind(this),
     };
     const submitApi = submitApiObj[api.submit];
 
@@ -267,9 +264,9 @@ export default class Platform extends BaseRequest {
         emitter.emit("completed", res as { aid: number; bvid: string });
       } catch (error) {
         emitter.emit("error", String(error));
-        throw error;
       }
     });
+    queue.start();
 
     return {
       emitter,
@@ -279,7 +276,7 @@ export default class Platform extends BaseRequest {
     };
   }
   /**
-   * 投稿视频，推荐submit使用client参数
+   * 投稿视频，推荐submit使用web参数
    * @param filePaths 文件路径
    * @param options
    * @param api
@@ -293,7 +290,7 @@ export default class Platform extends BaseRequest {
       submit: SubmitType;
     } = {
       uploader: "web",
-      submit: "client",
+      submit: "webV3",
     }
   ): Promise<{ aid: number; bvid: string }> {
     return new Promise(async (resolve, reject) => {
@@ -329,7 +326,7 @@ export default class Platform extends BaseRequest {
   }
 
   /**
-   * 编辑视频，推荐使用client api
+   * 编辑视频，推荐使用web api
    * @param aid 视频id
    * @param filePaths 文件路径
    * @param options
@@ -343,10 +340,10 @@ export default class Platform extends BaseRequest {
     mode: "append" | "replace" = "append",
     api: {
       uploader: UploaderType;
-      submit: "web" | "client";
+      submit: "web";
     } = {
       uploader: "web",
-      submit: "client",
+      submit: "web",
     },
     retryOptions: {
       times?: number;
@@ -355,7 +352,6 @@ export default class Platform extends BaseRequest {
   ) {
     this.auth.authLogin();
     const submitApiObj = {
-      client: this.editMediaClientApi.bind(this),
       web: this.editMediaWebApi.bind(this),
     };
     const submitApi = submitApiObj[api.submit];
@@ -374,9 +370,8 @@ export default class Platform extends BaseRequest {
         );
         emitter.emit("completed", res as { aid: number; bvid: string });
       } catch (error) {
-        // console.log("error", error);
+        if (filePaths.length === 0) throw error;
         emitter.emit("error", String(error));
-        throw new Error(error);
       }
     };
     // 编辑视频时，且为append模式，运行不设置视频
@@ -389,6 +384,7 @@ export default class Platform extends BaseRequest {
         }
         await submit();
       });
+      queue.start();
     }
 
     return {
@@ -414,10 +410,10 @@ export default class Platform extends BaseRequest {
     mode: "append" | "replace" = "append",
     api: {
       uploader: UploaderType;
-      submit: "web" | "client";
+      submit: "web";
     } = {
       uploader: "web",
-      submit: "client",
+      submit: "web",
     }
   ): Promise<{ aid: number; bvid: string }> {
     return new Promise(async (resolve, reject) => {
@@ -435,59 +431,6 @@ export default class Platform extends BaseRequest {
         reject(err);
       });
     });
-  }
-
-  /**
-   * 通过client api投稿视频
-   * @deprecated 由于 B 站投稿客户端已停用
-   */
-  async addMediaClientApi(
-    videos: { cid: number; filename: string; title: string; desc?: string }[],
-    options: MediaOptions
-  ): Promise<{
-    aid: number;
-    bvid: string;
-  }> {
-    this.auth.authLogin(["client"]);
-    this.checkOptions(options);
-    const data = {
-      copyright: 1,
-      tid: 124,
-      desc_format_id: 0,
-      desc: "",
-      recreate: -1,
-      dynamic: "",
-      interactive: 0,
-      videos: videos,
-      act_reserve_create: 0,
-      no_disturbance: 0,
-      no_reprint: 1,
-      subtitle: { open: 0, lan: "" },
-      dolby: 0,
-      lossless_music: 0,
-      up_selection_reply: false,
-      up_close_reply: false,
-      up_close_danmu: false,
-      mission_id: 0,
-      ...options,
-    };
-
-    if (options.cover && !options.cover.startsWith("http")) {
-      const coverRes = await this.uploadCover(options.cover);
-      data["cover"] = coverRes.url;
-    }
-
-    const csrf = this.auth.cookieObj.bili_jct;
-    return this.request.post(
-      "http://member.bilibili.com/x/vu/client/add",
-      data,
-      {
-        params: {
-          csrf: csrf,
-          access_key: this.auth.accessToken,
-        },
-      }
-    );
   }
 
   /**
@@ -526,12 +469,7 @@ export default class Platform extends BaseRequest {
       csrf: csrf,
       ...options,
     };
-
-    if (options.cover && !options.cover.startsWith("http")) {
-      const coverRes = await this.uploadCover(options.cover);
-      data["cover"] = coverRes.url;
-    }
-
+    await this.fillCoverUrls(data, options);
     // console.log("submit", data);
 
     return this.request.post(
@@ -586,12 +524,7 @@ export default class Platform extends BaseRequest {
       csrf: csrf,
       ...options,
     };
-
-    if (options.cover && !options.cover.startsWith("http")) {
-      const coverRes = await this.uploadCover(options.cover);
-      data["cover"] = coverRes.url;
-    }
-
+    await this.fillCoverUrls(data, options);
     // console.log("submit", data);
 
     return this.request.post("https://member.bilibili.com/x/vu/web/add", data, {
@@ -638,18 +571,23 @@ export default class Platform extends BaseRequest {
       csrf: csrf,
       ...options,
     };
-
-    if (options.cover && !options.cover.startsWith("http")) {
-      const coverRes = await this.uploadCover(options.cover);
-      data["cover"] = coverRes.url;
-    }
-
+    await this.fillCoverUrls(data, options);
     return this.request.post(
       "https://member.bilibili.com/x/vu/web/add/v3",
       data,
       {
         params: {
           t: Date.now(),
+          "x-bili-locale-json": JSON.stringify({
+            c_locale: { language: "zh", script: "Hans" },
+            always_translate: false,
+          }),
+          "x-bili-device-req-json": JSON.stringify({
+            platform: "web",
+            device: "pc",
+            mobi_app: "web_cn",
+            spmid: "0.0",
+          }),
           csrf: csrf,
         },
       }
@@ -675,15 +613,16 @@ export default class Platform extends BaseRequest {
    */
   async editMediaWebApi(
     videos: { cid: number; filename: string; title: string; desc?: string }[],
-    options: Partial<MediaOptions> & { aid: number },
+    options: Partial<MediaOptions> & { aid: number; sortByCid?: number[] },
     mode: "append" | "replace"
   ): Promise<{
     aid: number;
     bvid: string;
   }> {
     this.auth.authLogin();
+    const { sortByCid, ...mediaOptions } = options;
     const archive = await this.getArchive({
-      aid: options.aid,
+      aid: mediaOptions.aid,
     });
     const archiveData = archive.archive;
     for (const key of [
@@ -705,22 +644,25 @@ export default class Platform extends BaseRequest {
       videos: [],
       ...archiveData,
       csrf: csrf,
-      ...options,
+      ...mediaOptions,
+      watermark: {
+        state: mediaOptions.watermark?.state ?? archive.watermark.state,
+      },
     };
     this.checkOptions(data);
 
     data.aid = Number(data.aid);
-    if (data.cover && !data.cover.startsWith("http")) {
-      const coverRes = await this.uploadCover(data.cover);
-      data["cover"] = coverRes.url;
-    }
+    await this.fillCoverUrls(data, data);
     if (data.desc_v2) {
       data.desc = this.convertDescV2ToDesc(data.desc_v2);
     }
     if (mode === "append") {
-      data.videos = [...archive.videos, ...videos];
+      data.videos = this.sortVideosByCid(
+        [...archive.videos, ...videos],
+        sortByCid
+      );
     } else if (mode === "replace") {
-      data.videos = videos;
+      data.videos = this.sortVideosByCid(videos, sortByCid);
     } else {
       throw new Error("mode can only be append or replace");
     }
@@ -731,6 +673,16 @@ export default class Platform extends BaseRequest {
       {
         params: {
           t: Date.now(),
+          "x-bili-locale-json": JSON.stringify({
+            c_locale: { language: "zh", script: "Hans" },
+            always_translate: false,
+          }),
+          "x-bili-device-req-json": JSON.stringify({
+            platform: "web",
+            device: "pc",
+            mobi_app: "web_cn",
+            spmid: "0.0",
+          }),
           csrf: csrf,
         },
       }
@@ -738,73 +690,26 @@ export default class Platform extends BaseRequest {
   }
 
   /**
-   * 通过client api接口编辑视频
-   * @deprecated 由于 B 站投稿客户端已停用
+   * 解析单张封面：本地文件会先上传到B站图床，http 地址原样保留
+   * @param cover 本地文件路径或图片地址
    */
-  async editMediaClientApi(
-    videos: { cid: number; filename: string; title: string; desc?: string }[],
-    options: Partial<MediaOptions> & { aid: number },
-    mode: "append" | "replace"
-  ): Promise<{
-    aid: number;
-    bvid: string;
-  }> {
-    this.auth.authLogin(["client"]);
-    const archive = await this.getArchive({
-      aid: options.aid,
-    });
-    const archiveData = archive.archive;
-    for (const key of [
-      "recreate",
-      "human_type2",
-      "activity",
-      "attrs",
-      "tp_info",
-    ]) {
-      delete archiveData[key];
-    }
-
-    const data: MediaOptions & {
-      videos: { cid: number; filename: string; title: string; desc?: string }[];
-      aid: number;
-    } = {
-      videos: [],
-      ...archiveData,
-      ...options,
-    };
-    this.checkOptions(data);
-
-    data.aid = Number(data.aid);
-
-    if (data.cover && !data.cover.startsWith("http")) {
-      const coverRes = await this.uploadCover(data.cover);
-      data["cover"] = coverRes.url;
-    }
-    if (data.desc_v2) {
-      data.desc = this.convertDescV2ToDesc(data.desc_v2);
-    }
-    if (mode === "append") {
-      data.videos = [...archive.videos, ...videos];
-    } else if (mode === "replace") {
-      data.videos = videos;
-      if (data.videos.length === 0) {
-        throw new Error("videos can not be empty");
-      }
-    } else {
-      throw new Error("mode can only be append or replace");
-    }
-
-    const csrf = this.auth.cookieObj.bili_jct;
-    return this.request.post(
-      "http://member.bilibili.com/x/vu/client/edit",
-      data,
-      {
-        params: {
-          access_key: this.auth.accessToken,
-          csrf: csrf,
-        },
-      }
-    );
+  private async resolveCoverUrl(cover?: string) {
+    if (!cover || cover.startsWith("http")) return null;
+    const coverRes = await this.uploadCover(cover);
+    return coverRes.url;
+  }
+  /**
+   * 处理投稿封面：cover 为 16:9 封面，cover43 为 4:3 封面，
+   * 本地路径会先上传再写入，已有的 http 地址保持不变
+   */
+  private async fillCoverUrls(
+    data: { cover?: string; cover43?: string },
+    options: Partial<MediaOptions>
+  ) {
+    const cover = await this.resolveCoverUrl(options.cover);
+    if (cover) data.cover = cover;
+    const cover43 = await this.resolveCoverUrl(options.cover43);
+    if (cover43) data.cover43 = cover43;
   }
 
   /**
@@ -905,6 +810,32 @@ export default class Platform extends BaseRequest {
     //   );
     // }
     return true;
+  }
+  private sortVideosByCid(
+    videos: { cid: number; filename: string; title: string; desc?: string }[],
+    cidOrder?: number[]
+  ) {
+    if (!cidOrder || cidOrder.length === 0) {
+      return videos;
+    }
+    const orderMap = new Map();
+    cidOrder.forEach((cid, index) => {
+      if (!orderMap.has(cid)) {
+        orderMap.set(cid, index);
+      }
+    });
+    const matchedVideos = [];
+    const unmatchedVideos = [];
+    videos.forEach(video => {
+      const order = orderMap.get(video.cid);
+      if (order === undefined) {
+        unmatchedVideos.push(video);
+        return;
+      }
+      matchedVideos.push({ video, order });
+    });
+    matchedVideos.sort((left, right) => left.order - right.order);
+    return [...matchedVideos.map(item => item.video), ...unmatchedVideos];
   }
   /**
    * 获取推荐标签

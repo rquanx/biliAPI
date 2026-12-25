@@ -1,8 +1,16 @@
+import crypto from "node:crypto";
 import { BaseRequest } from "../base/index.js";
-import { md5 } from "../utils/index.js";
+import { md5, parseSetCookie } from "../utils/index.js";
 import { TypedEmitter } from "tiny-typed-emitter";
 
 import type { CommonResponse } from "../types/index.js";
+
+const CORRESPOND_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDLgd2OAkcGVtoE3ThUREbio0Eg
+Uc/prcajMKXvkCKFCWhJYJcLkcM2DKKcSeFpD/j6Boy538YXnR6VhcuUJOhH2x71
+nzPjfdTcqMz7djHum0qSZA0AyCBDABUqCrfNgCiJ00Ra7GmRj+YCK1NJEuewlb40
+JNrRuoEUXpabUzGB8QIDAQAB
+-----END PUBLIC KEY-----`;
 
 const enum Event {
   start = "start",
@@ -38,11 +46,26 @@ type WebLoginResponse = CommonResponse<{
 interface WebCompleteResponse {
   DedeUserID: string;
   DedeUserID__ckMd5: string;
-  Expires: string;
+  /** SESSDATA 的过期时间，Unix 秒级时间戳；未提供有效过期属性时省略 */
+  expires?: string;
   SESSDATA: string;
   bili_jct: string;
-  gourl: string;
-  first_domain: string;
+  refresh_token: string;
+  buvid3?: string;
+  buvid4?: string;
+}
+/** 刷新 Cookie 所需的凭证，`completed` 事件的返回值可直接传入 */
+export interface WebCredential {
+  SESSDATA: string;
+  bili_jct: string;
+  /** 登录或上一次刷新返回的 refresh_token，即 Cookie 中的 ac_time_value */
+  refresh_token: string;
+  DedeUserID?: string;
+  buvid3?: string;
+  buvid4?: string;
+}
+/** 刷新后的凭证，结构与 `completed` 事件一致，可直接用于下一次刷新 */
+export interface WebRefreshResponse extends Partial<WebCompleteResponse> {
   refresh_token: string;
 }
 interface WebEmitterEvents {
@@ -258,22 +281,25 @@ export class TvQrcodeLogin extends BaseRequest {
  */
 export class WebQrcodeLogin extends BaseRequest {
   private timmer: NodeJS.Timeout | null = null;
+  private extraCookie;
   interval: number = 2000;
   emitter = new TypedEmitter<WebEmitterEvents>();
   on: TypedEmitter<WebEmitterEvents>["on"];
   once: TypedEmitter<WebEmitterEvents>["once"];
   off: TypedEmitter<WebEmitterEvents>["off"];
 
-  constructor() {
+  /** @param params.extraCookie 是否通过 getBuvid 获取额外的 buvid3、buvid4 Cookie，默认 true */
+  constructor(params: { extraCookie?: boolean } = {}) {
     super(undefined, {
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         cookie: null,
       },
     });
-    this.on = this.emitter.on.bind(this);
-    this.once = this.emitter.once.bind(this);
-    this.off = this.emitter.off.bind(this);
+    this.extraCookie = params.extraCookie ?? true;
+    this.on = this.emitter.on.bind(this.emitter);
+    this.once = this.emitter.once.bind(this.emitter);
+    this.off = this.emitter.off.bind(this.emitter);
   }
 
   /**
@@ -289,9 +315,14 @@ export class WebQrcodeLogin extends BaseRequest {
   }
   /**
    * 轮询二维码状态
-   * @param auth_code
+   * 同时返回响应头中的 cookies 和 SESSDATA 过期时间 expires（Unix 秒级时间戳字符串）
+   * @param qrcode_key
    */
-  async poll(qrcode_key: string): Promise<WebLoginResponse> {
+  async poll(
+    qrcode_key: string
+  ): Promise<
+    WebLoginResponse & { cookies: Record<string, string>; expires?: string }
+  > {
     const res = await this.request.get(
       "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
       {
@@ -303,33 +334,28 @@ export class WebQrcodeLogin extends BaseRequest {
         },
       }
     );
-    return res.data;
+    return { ...res.data, ...parseSetCookie(res.headers["set-cookie"]) };
   }
 
   async login() {
-    function paramsToObject(entries: any) {
-      const result: {
-        [key: string]: any;
-      } = {};
-      for (const [key, value] of entries) {
-        // each 'entry' is a [key, value] tupple
-        result[key] = value;
-      }
-      return result;
+    let extraCookies = {};
+    if (this.extraCookie) {
+      const { buvid3, buvid } = await this.getBuvid();
+      extraCookies = { buvid3, buvid4: buvid };
     }
-
     const data = await this.getQrcode();
     const qrcode_key = data.qrcode_key;
 
     this.emitter.emit(Event.start);
     let count = 0;
     const timer = setInterval(async () => {
-      const res = await this.poll(qrcode_key);
+      const { cookies, expires, ...res } = await this.poll(qrcode_key);
       const response = res.data;
       if (response.code === 0) {
-        const url = new URL(response.url);
         const data = {
-          ...paramsToObject(url.searchParams.entries()),
+          ...extraCookies,
+          ...cookies,
+          expires,
           refresh_token: response.refresh_token,
         } as WebCompleteResponse;
         this.emitter.emit(Event.completed, data);
@@ -387,5 +413,146 @@ export class WebQrcodeLogin extends BaseRequest {
     } else {
       this.emitter.removeAllListeners();
     }
+  }
+
+  /**
+   * 检查 Cookie 是否需要刷新
+   * @param credential 登录或上一次刷新返回的凭证
+   * @returns 是否需要刷新，Cookie 已失效时抛出异常
+   */
+  async checkRefresh(credential: WebCredential): Promise<boolean> {
+    const info = await this.getCookieInfo(credential);
+    return !!info?.refresh;
+  }
+  private async getCookieInfo(credential: WebCredential) {
+    const res = await this.request.get(
+      "https://passport.bilibili.com/x/passport-login/web/cookie/info",
+      {
+        headers: { cookie: this.buildCookie(credential) },
+        extra: { rawResponse: true },
+      }
+    );
+    if (res.data.code === -101) {
+      throw new Error(`Cookie 已失效：${res.data.message}`);
+    }
+    if (res.data.code !== 0) {
+      throw new Error(`检查 Cookie 是否需要刷新失败：${res.data.message}`);
+    }
+    return res.data.data;
+  }
+  /**
+   * 刷新 Cookie，刷新后旧的 refresh_token 会失效
+   * @param credential 登录或上一次刷新返回的凭证
+   * @returns 刷新后的凭证，其中 refresh_token 用于下一次刷新
+   */
+  async refresh(credential: WebCredential): Promise<WebRefreshResponse> {
+    const refreshCsrf = await this.getRefreshCsrf(credential);
+    const res = await this.request.post(
+      "https://passport.bilibili.com/x/passport-login/web/cookie/refresh",
+      {
+        csrf: credential.bili_jct,
+        refresh_csrf: refreshCsrf,
+        refresh_token: credential.refresh_token,
+        source: "main_web",
+      },
+      {
+        headers: { cookie: this.buildCookie(credential, crypto.randomUUID()) },
+        extra: { rawResponse: true },
+      }
+    );
+    if (res.status !== 200 || res.data?.code !== 0) {
+      throw new Error(`刷新 Cookie 失败：${res.data?.message ?? res.status}`);
+    }
+    const { cookies, expires } = parseSetCookie(res.headers["set-cookie"]);
+    if (!cookies.SESSDATA || !cookies.bili_jct) {
+      throw new Error("刷新 Cookie 失败：响应中缺少 SESSDATA 或 bili_jct");
+    }
+    const newCredential = {
+      SESSDATA: cookies.SESSDATA,
+      bili_jct: cookies.bili_jct,
+      DedeUserID: cookies.DedeUserID,
+      refresh_token: res.data.data.refresh_token,
+      buvid3: credential.buvid3,
+      buvid4: credential.buvid4,
+    };
+    await this.confirmRefresh(credential, newCredential);
+    const result: WebRefreshResponse = {
+      ...cookies,
+      expires,
+      refresh_token: newCredential.refresh_token,
+    };
+    if (this.extraCookie) {
+      const { buvid3, buvid } = await this.getBuvid();
+      result.buvid3 = buvid3;
+      result.buvid4 = buvid;
+    }
+    return result;
+  }
+  private buildCookie(credential: WebCredential, buvid3?: string) {
+    const cookies: { [key: string]: string } = {
+      SESSDATA: credential.SESSDATA,
+      bili_jct: credential.bili_jct,
+      ac_time_value: credential.refresh_token,
+    };
+    if (credential.DedeUserID) cookies.DedeUserID = credential.DedeUserID;
+    const b3 = buvid3 ?? credential.buvid3;
+    if (b3) cookies.buvid3 = b3;
+    if (credential.buvid4) cookies.buvid4 = credential.buvid4;
+    return Object.entries(cookies)
+      .map(([key, value]) => `${key}=${value}`)
+      .join("; ");
+  }
+  private getCorrespondPath(timestamp: number) {
+    const encrypted = crypto.publicEncrypt(
+      {
+        key: CORRESPOND_PUBLIC_KEY,
+        padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+        oaepHash: "sha256",
+      },
+      Buffer.from(`refresh_${timestamp}`)
+    );
+    return encrypted.toString("hex");
+  }
+  private async getRefreshCsrf(credential: WebCredential) {
+    // 本机时钟偏快几秒就可能导致 correspond 返回 404。
+    const info = await this.getCookieInfo(credential);
+    const timestamp = info?.timestamp;
+    if (!Number.isSafeInteger(timestamp) || timestamp <= 0) {
+      throw new Error("刷新 Cookie 失败：服务器时间戳无效");
+    }
+    const res = await this.request.get(
+      `https://www.bilibili.com/correspond/1/${this.getCorrespondPath(timestamp)}`,
+      {
+        headers: { cookie: this.buildCookie(credential, crypto.randomUUID()) },
+        validateStatus: status => status === 200 || status === 404,
+        extra: { rawResponse: true },
+      }
+    );
+    if (res.status === 404) {
+      throw new Error("correspondPath 过期或错误");
+    }
+    const refreshCsrf = /<div id="1-name">(.+?)<\/div>/.exec(res.data)?.[1];
+    if (!refreshCsrf) {
+      throw new Error("获取刷新 Cookie 的 csrf 失败");
+    }
+    return refreshCsrf;
+  }
+  private async confirmRefresh(
+    oldCredential: WebCredential,
+    newCredential: WebCredential
+  ) {
+    await this.request.post(
+      "https://passport.bilibili.com/x/passport-login/web/confirm/refresh",
+      {
+        refresh_csrf: "refresh_csrf",
+        source: "main_web",
+        csrf: newCredential.bili_jct,
+        refresh_token: oldCredential.refresh_token,
+      },
+      {
+        headers: { cookie: this.buildCookie(newCredential) },
+        extra: { rawResponse: true },
+      }
+    );
   }
 }

@@ -7,8 +7,6 @@ import Auth from "../base/Auth.js";
 import type {
   MyInfoV2ReturnType,
   GetUserInfoReturnType,
-  Season,
-  Series,
   SeriesMeta,
   SeriesArchive,
   SeasonMeta,
@@ -50,6 +48,7 @@ export default class User extends BaseRequest {
       token: "",
       platform: "web",
       web_location: "1550101",
+      ...this.dm,
     });
 
     let cookie = this.auth.cookie;
@@ -280,29 +279,6 @@ export default class User extends BaseRequest {
           referer: `https://space.bilibili.com/${params.mid}`,
         },
       }
-    );
-  }
-  /**
-   * 合集和视频列表
-   */
-  async getCollectionList(params: {
-    mid: number;
-    page_size?: number;
-    page_num?: number;
-  }): Promise<{
-    items_lists: {
-      page: {
-        total: number;
-        page_num: number;
-        page_size: number;
-      };
-      seasons_list: Season[];
-      series_list: Series[];
-    };
-  }> {
-    const signParams = await this.WbiSign(params);
-    return this.request.get(
-      `https://api.bilibili.com/x/space/collection/list?${signParams}`
     );
   }
   /**

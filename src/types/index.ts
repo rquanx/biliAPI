@@ -37,12 +37,14 @@ interface _VideoId {
 export type VideoId = RequireAtLeastOne<_VideoId, "aid" | "bvid">;
 
 export interface MediaOptions {
-  /** 封面，如果不是http:，会尝试上传 */
+  /** 16:9 封面，如果不是http:，会尝试上传 */
   cover?: string;
+  /** 4:3 封面（首页推荐流），如果不是http:，会尝试上传；不传时由B站从 cover 裁剪 */
+  cover43?: string;
   /** 标题 */
   title: string;
-  /** 1: 自制，2: 转载，转载必须有source字段，且不能超过200字 */
-  copyright?: 1 | 2;
+  /** 1: 自制，2: 转载，转载必须有source字段，且不能超过200字，3：指定创作声明 */
+  copyright?: 1 | 2 | 3;
   /** copyright=2之后必填的字段 */
   source?: string;
   /** 分区id */
@@ -88,6 +90,15 @@ export interface MediaOptions {
   human_type2?: number;
   /** 定时发布：10位秒级时间戳。必须距离提交时间>7200秒 */
   dtime?: number;
+  /** 在个人空间-投稿中隐藏：1：隐藏，2：不隐藏 */
+  space_hidden?: 1 | 2;
+  /** 添加水印：非转载时有效，缺省值为开启，0：关闭，1 开启 */
+  watermark?: {
+    state: 0 | 1;
+  };
+  creation_statement?: {
+    id: number;
+  };
 }
 
 export interface MediaPartOptions {

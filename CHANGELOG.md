@@ -1,3 +1,19 @@
+# 2.16.0
+
+- 同步上游 2.12.1–2.16.0 全部变更（上游仓库已删除，源码自 npm dist 还原，构建产物与 npm 发布版逐字节一致）
+- 新增必剪 ASR 语音识别模块（`BcutASR`）
+- Web 扫码登录新增 Cookie 刷新流程（`checkRefresh`/`refresh`），`poll` 返回 cookies 与 SESSDATA 过期时间
+- 投稿默认 submit 改为 `webV3`，移除已停用的 client api
+- 投稿/编辑支持 `cover43`（4:3 封面）、`watermark`、`creation_statement`、`space_hidden`
+- 编辑稿件支持 `sortByCid` 自定义分P排序
+- 评论新增 `listV2`/`subList` 接口，`add` 的 `gain_source` 改为 `gaia_source`
+- 视频新增 `playerInfo`（播放器信息）与 `downloadSubtitle`（字幕转 srt）
+- `RangeDownloader` 重写：pipeline 流式写入、Content-Range 校验、`cleanup` 清理
+- 上传健壮性：分片超时/断流/取消统一结算、`lineBlacklist` 线路黑名单
+- 新增 `parseSetCookie`、`subtitleJsonToSrt` 工具函数
+- 修复 `getBuvid` 取值错误（`res.data.b_3` 恒为 undefined）
+- 移除 `user.getCollectionList`
+
 # 2.12.0
 
 - `WebVideoUploader` 增加 `bcutPreUpload` 选项规避 406 风控

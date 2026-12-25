@@ -2,6 +2,12 @@ import { BaseRequest } from "../base/index.js";
 import Auth from "../base/Auth.js";
 
 import type { GenerateNumberRange } from "../types/utils.js";
+import type {
+  ReplyListV2Options,
+  ReplyListV2Result,
+  SubReplyListOptions,
+  SubReplyListResult,
+} from "../types/reply.js";
 
 export default class Reply extends BaseRequest {
   oid?: number;
@@ -58,10 +64,42 @@ export default class Reply extends BaseRequest {
       oid: this.oid,
       type: this.type,
       ...params,
-      csrf: this.auth.cookieObj.bili_jct,
+      csrf: this?.auth?.cookieObj?.bili_jct,
     };
     return this.request.get(url, {
       params: data,
+    });
+  }
+
+  /** 新版一级评论列表，按 cursor.next 翻页 */
+  async listV2(
+    params: ReplyListV2Options & {
+      oid?: number;
+      type?: number;
+    } = {}
+  ): Promise<ReplyListV2Result> {
+    return this.request.get("https://api.bilibili.com/x/v2/reply/main", {
+      params: {
+        oid: this.oid,
+        type: this.type,
+        mode: 3,
+        next: 0,
+        ps: 20,
+        ...params,
+      },
+      extra: { useCookie: this.noAuthUseCookie },
+    });
+  }
+  /** 楼中楼评论列表，按页码翻页 */
+  async subList(
+    params: SubReplyListOptions & {
+      oid?: number;
+      type?: number;
+    }
+  ): Promise<SubReplyListResult> {
+    return this.request.get("https://api.bilibili.com/x/v2/reply/reply", {
+      params: { oid: this.oid, type: this.type, pn: 1, ps: 20, ...params },
+      extra: { useCookie: this.noAuthUseCookie },
     });
   }
 
@@ -104,19 +142,22 @@ export default class Reply extends BaseRequest {
     plat: 1 | 2 | 3 | 4;
     at_name_to_mid?: string;
     pictures?: string;
-    gain_source?: "main_web" | string;
+    gaia_source?: string;
+    /** @deprecated 请改用 gaia_source */
+    gain_source?: string;
   }): Promise<{
     rpid: number;
   }> {
-    this.auth.authLogin();
+    await this.auth.authLogin();
     const url = `https://api.bilibili.com/x/v2/reply/add`;
+    const { gain_source, gaia_source, ...fields } = params;
     const data = {
       oid: this.oid,
       type: this.type,
-      gain_source: "main_web",
+      gaia_source: gaia_source ?? gain_source ?? "main_web",
       csrf: this.auth.cookieObj.bili_jct,
       statistics: JSON.stringify({ appId: 100, platform: 5 }),
-      ...params,
+      ...fields,
     };
 
     const signParams = await this.WbiSign({

@@ -4,6 +4,51 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
 
+/**
+ * 解析 Set-Cookie 响应头，保留 Cookie 原始编码。
+ * expires 为 SESSDATA 的过期时间（Unix 秒级时间戳字符串）。
+ */
+export function parseSetCookie(
+  setCookie: string | string[] = []
+): {
+  cookies: Record<string, string>;
+  expires?: string;
+} {
+  const cookies = new Map<string, string>();
+  let expires: string | undefined;
+  for (const cookie of Array.isArray(setCookie) ? setCookie : [setCookie]) {
+    const [pair, ...attributes] = cookie.split(";");
+    const separator = pair.indexOf("=");
+    if (separator <= 0) continue;
+    const name = pair.slice(0, separator).trim();
+    cookies.set(name, pair.slice(separator + 1).trim());
+    if (name !== "SESSDATA") continue;
+    let expiresAt: number | undefined;
+    let maxAge: number | undefined;
+    for (const attribute of attributes) {
+      const separator = attribute.indexOf("=");
+      if (separator < 0) continue;
+      const name = attribute.slice(0, separator).trim().toLowerCase();
+      const value = attribute.slice(separator + 1).trim();
+      if (name === "expires") {
+        const timestamp = Date.parse(value);
+        if (Number.isFinite(timestamp)) {
+          expiresAt = Math.floor(timestamp / 1000);
+        }
+      } else if (name === "max-age" && /^-?\d+$/.test(value)) {
+        const seconds = Number(value);
+        if (Number.isSafeInteger(seconds)) maxAge = seconds;
+      }
+    }
+    // Max-Age 与 Expires 同时存在时，优先使用 Max-Age。
+    if (maxAge !== undefined) {
+      expiresAt = Math.floor(Date.now() / 1000) + Math.max(0, maxAge);
+    }
+    expires = expiresAt === undefined ? undefined : String(expiresAt);
+  }
+  return { cookies: Object.fromEntries(cookies), expires };
+}
+
 export async function getFileSize(filePath: string) {
   try {
     const stats = await fs.promises.stat(filePath);
@@ -177,28 +222,71 @@ export async function spawnChild(
 /**
  * 重试函数
  * @param fn 要重试的函数
- * @param times 重试次数
+ * @param times 最大尝试次数（含首次），传 0 时只执行首次请求
  * @param delay 重试间隔时间
  */
-export function retry<T>(
+export async function retry<T>(
   fn: () => Promise<T>,
   times: number = 3,
   delay: number = 1000
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    function attempt(currentTimes: number) {
-      fn()
-        .then(resolve)
-        .catch(err => {
-          setTimeout(() => {
-            if (currentTimes === 1) {
-              reject(err);
-            } else {
-              attempt(currentTimes - 1);
-            }
-          }, delay);
-        });
+  const maxAttempts = Number.isSafeInteger(times) && times > 0 ? times : 1;
+  for (let attempt = 1; attempt < maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
-    attempt(times);
-  });
+  }
+  return fn();
+}
+
+function padNumber(value: number, length: number = 2) {
+  return String(value).padStart(length, "0");
+}
+function formatSrtTimestamp(seconds: number) {
+  const totalMs = Math.max(0, Math.round(seconds * 1000));
+  const hours = Math.floor(totalMs / 3600000);
+  const minutes = Math.floor((totalMs % 3600000) / 60000);
+  const secs = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  return `${padNumber(hours)}:${padNumber(minutes)}:${padNumber(secs)},${padNumber(ms, 3)}`;
+}
+
+interface SubtitleJsonItem {
+  from: number;
+  to: number;
+  location?: number;
+  content: string;
+}
+interface SubtitleJsonData {
+  font_size?: number;
+  font_color?: string;
+  background_alpha?: number;
+  background_color?: string;
+  stroke?: string;
+  body: SubtitleJsonItem[];
+}
+export function subtitleJsonToSrt(
+  data: SubtitleJsonData | {
+    body: SubtitleJsonItem[];
+  },
+  options: {
+    offset?: number;
+  } = {}
+): string {
+  const body = data.body || [];
+  if (!Array.isArray(body)) {
+    throw new Error("subtitleJsonToSrt: body must be an array");
+  }
+  const offset = options.offset ?? 0;
+  const rows = [...body]
+    .sort((a, b) => a.from - b.from)
+    .map((item, index) => {
+      const start = formatSrtTimestamp(item.from + offset);
+      const end = formatSrtTimestamp(item.to + offset);
+      const content = item.content?.trim() || "";
+      return `${index + 1}\n${start} --> ${end}\n${content}`;
+    });
+  return rows.join("\n\n") + (rows.length ? "\n" : "");
 }
